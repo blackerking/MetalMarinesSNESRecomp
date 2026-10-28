@@ -1,0 +1,16 @@
+diff --git a/runner/src/common_rtl.c b/runner/src/common_rtl.c
+index 8c138b8..8d99a81 100644
+--- a/runner/src/common_rtl.c
++++ b/runner/src/common_rtl.c
+@@ -469,7 +469,10 @@ void RtlReset(int mode) {
+   g_audio_recovery_anchor_r = 0;
+   g_audio_last_output_l = 0;
+   g_audio_last_output_r = 0;
+-  g_spc_player->initialize(g_spc_player);
++  /* A host that drives the guest's own APU upload path leaves this NULL,
++   * which host_main.h documents as supported -- so a soft reset from such a
++   * host must not dereference it. */
++  if (g_spc_player) g_spc_player->initialize(g_spc_player);
+   RtlApuUnlock();
+   /* After the hardware, so the title reboots against the reset machine. */
+   if (g_rtl_game_info && g_rtl_game_info->hardware_reset)

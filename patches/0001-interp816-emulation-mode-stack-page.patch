@@ -1,0 +1,32 @@
+diff --git a/runner/src/snes/interp816.c b/runner/src/snes/interp816.c
+index 938fb45..314eaaf 100644
+--- a/runner/src/snes/interp816.c
++++ b/runner/src/snes/interp816.c
+@@ -991,7 +991,9 @@ static void interp816_doOpcode(Interp816* cpu, uint8_t opcode) {
+       break;
+     }
+     case 0x1b: { // tcs imp
+-      cpu->sp = cpu->a;
++      // Same emulation-mode stack-page rule as TXS (case 0x9a). TCS moves all
++      // 16 bits of C regardless of the M flag, so only the E case is special.
++      cpu->sp = cpu->e ? (uint16_t)(0x100 | (cpu->a & 0xff)) : cpu->a;
+       break;
+     }
+     case 0x1c: { // trb abs
+@@ -1789,7 +1791,15 @@ static void interp816_doOpcode(Interp816* cpu, uint8_t opcode) {
+       break;
+     }
+     case 0x9a: { // txs imp
+-      cpu->sp = cpu->x;
++      // In emulation mode the stack is locked to page 1: SH is forced to $01
++      // and only SL is loaded. interp816_pushByte/pullByte already re-apply
++      // this rule after every inc/dec, and interp816_setFlags applies it on
++      // entry to emulation mode -- TXS/TCS were the only writes to sp that
++      // skipped it. Missing it here is silently destructive rather than
++      // fatal: a reset routine's canonical `LDX #$ff; TXS; CLC; XCE` leaves
++      // the stack at $00ff instead of $01ff, so the game runs with its whole
++      // stack sitting on top of direct page $00xx.
++      cpu->sp = cpu->e ? (uint16_t)(0x100 | (cpu->x & 0xff)) : cpu->x;
+       break;
+     }
+     case 0x9b: { // txy imp

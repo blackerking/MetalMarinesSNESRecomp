@@ -1,0 +1,67 @@
+diff --git a/runner/src/cpu_state.c b/runner/src/cpu_state.c
+index 57fe6bc..0bc3e7d 100644
+--- a/runner/src/cpu_state.c
++++ b/runner/src/cpu_state.c
+@@ -1048,7 +1048,36 @@ static int _ram_guard_blocks(CpuState *cpu, uint32 pc24) {
+     return 0;
+ }
+ 
++/* Native overrides (cpu_state.h). Few enough that a linear scan in front of
++ * the binary search costs nothing measurable, and it keeps every lookup path
++ * -- there are four -- honest without touching any of them. */
++#define RECOMP_NATIVE_BODY_MAX 8
++static DispatchEntry g_native_bodies[RECOMP_NATIVE_BODY_MAX];
++static unsigned g_native_body_count = 0;
++
++int RecompSetNativeBody(uint32 pc24, RecompReturn (*fn)(CpuState *)) {
++    pc24 &= 0xFFFFFFu;
++    for (unsigned i = 0; i < g_native_body_count; ++i) {
++        if (g_native_bodies[i].pc24 != pc24) continue;
++        for (unsigned v = 0; v < 4; ++v) g_native_bodies[i].variant[v] = fn;
++        if (fn == NULL) {
++            g_native_bodies[i] = g_native_bodies[--g_native_body_count];
++        }
++        return 1;
++    }
++    if (fn == NULL) return 1;
++    if (g_native_body_count >= RECOMP_NATIVE_BODY_MAX) return 0;
++    DispatchEntry *e = &g_native_bodies[g_native_body_count++];
++    e->pc24 = pc24;
++    for (unsigned v = 0; v < 4; ++v) e->variant[v] = fn;
++    e->inline_arg_bytes = 0;
++    return 1;
++}
++
+ static const DispatchEntry *_cpu_dispatch_find(uint32 pc24) {
++    for (unsigned i = 0; i < g_native_body_count; ++i) {
++        if (g_native_bodies[i].pc24 == pc24) return &g_native_bodies[i];
++    }
+     unsigned lo = 0;
+     unsigned hi = ACTIVE_DISPATCH_COUNT;
+     while (lo < hi) {
+diff --git a/runner/src/cpu_state.h b/runner/src/cpu_state.h
+index f9b1e26..200df28 100644
+--- a/runner/src/cpu_state.h
++++ b/runner/src/cpu_state.h
+@@ -547,6 +547,21 @@ typedef struct DispatchEntry {
+ extern const DispatchEntry g_dispatch_table[];
+ extern const unsigned       g_dispatch_table_count;
+ 
++/* Native override: let a port take one routine over entirely, at its own
++ * address, so every caller keeps working unchanged.
++ *
++ * A static recompilation does not have to stay inside the machine it came
++ * from. Once a routine is understood, reimplementing it in C is both clearer
++ * than patching 65816 into a ROM's free space and free of that machine's
++ * limits -- a text engine rewritten this way can read a script of any length
++ * from a file instead of a 16 KB buffer addressed by a 16-bit cursor.
++ *
++ * The override is consulted before the generated table, for every (m,x), and
++ * the body is called exactly where the compiled one would have been: same
++ * entry, same RecompReturn contract, same stack discipline. Registering NULL
++ * removes it. Returns 0 if there is no room left. */
++int RecompSetNativeBody(uint32 pc24, RecompReturn (*fn)(CpuState *));
++
+ /* RAM-routine guard: a WRAM-resident ($7E/$7F) AOT body is literal recompilation
+  * of a snapshot of runtime-generated code. Because WRAM is mutable, dispatch to
+  * such a body is permitted ONLY while the live bytes still hash-match the exact

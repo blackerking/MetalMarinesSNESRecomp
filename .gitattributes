@@ -1,0 +1,8 @@
+# Patch files must stay LF. `git apply` compares context lines byte for byte,
+# so a patch checked out with CRLF on Windows fails to apply against the
+# submodule's LF sources -- which would break tools/apply_runtime_patches.sh
+# on a fresh clone, and with it the interp816 stack fix the build depends on.
+*.patch -text
+
+# Shell scripts likewise: CRLF in a #! script breaks it under real bash.
+*.sh text eol=lf

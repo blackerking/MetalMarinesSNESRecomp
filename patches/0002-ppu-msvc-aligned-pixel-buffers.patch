@@ -1,0 +1,32 @@
+diff --git a/runner/src/snes/ppu.h b/runner/src/snes/ppu.h
+index 3a16498..e644c2f 100644
+--- a/runner/src/snes/ppu.h
++++ b/runner/src/snes/ppu.h
+@@ -72,7 +72,17 @@ typedef struct PpuWsElasticSeg {
+ 
+ typedef uint16_t PpuZbufType;
+ 
+-typedef struct PpuPixelPrioBufs {
++// MSVC's C compiler has no __attribute__; __declspec(align) goes before the
++// struct keyword instead of after the closing brace.
++#if defined(_MSC_VER) && !defined(__clang__)
++#define PPU_ALIGN8_PRE __declspec(align(8))
++#define PPU_ALIGN8_POST
++#else
++#define PPU_ALIGN8_PRE
++#define PPU_ALIGN8_POST __attribute__((aligned(8)))
++#endif
++
++typedef PPU_ALIGN8_PRE struct PpuPixelPrioBufs {
+   // This holds the prio in the upper 8 bits and the color in the lower 8 bits.
+   // Sized for the widescreen border; logical screen x maps to
+   // data[x + kPpuExtraLeftRight].
+@@ -82,7 +92,7 @@ typedef struct PpuPixelPrioBufs {
+   // offset aborts on ARM -- and which ones do shifts whenever a field
+   // above them grows.
+   PpuZbufType data[kPpuBufWidth];
+-} __attribute__((aligned(8))) PpuPixelPrioBufs;
++} PPU_ALIGN8_POST PpuPixelPrioBufs;
+ 
+ static inline void PpuWidescreenAdjustPinnedWindowEdges(
+     int screen_left, int screen_right, int *w1l, int *w1r, int *w2l,

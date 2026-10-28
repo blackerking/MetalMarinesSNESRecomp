@@ -1,0 +1,746 @@
+diff --git a/recompiler-rs/src/bin/analyze.rs b/recompiler-rs/src/bin/analyze.rs
+index 4eebd5d..d74d32b 100644
+--- a/recompiler-rs/src/bin/analyze.rs
++++ b/recompiler-rs/src/bin/analyze.rs
+@@ -119,6 +119,7 @@ struct Inputs {
+     hle_dispatch: HashMap<u32, String>,
+     inline_skip: HashMap<u32, i32>,
+     terminal_jsr_sites: BTreeSet<u32>,
++    brk_rti_sites: BTreeSet<u32>,
+     declared_exit_modes: HashMap<(u32, u8, u8), (u8, u8)>,
+     declared_exit_sets: HashMap<(u32, u8, u8), Vec<(u8, u8)>>,
+     /// Synthetic reloc regions redirecting WRAM ram_routine entries to blob
+@@ -266,6 +267,7 @@ fn load_inputs(cfg_dir: &Path, rom: &mut Vec<u8>, all_cfg_roots: bool) -> Result
+     let mut hle_dispatch = HashMap::new();
+     let mut inline_skip = HashMap::new();
+     let mut terminal_jsr_sites = BTreeSet::new();
++    let mut brk_rti_sites = BTreeSet::new();
+     let mut declared_exit_modes = HashMap::new();
+     let mut declared_exit_sets: HashMap<(u32, u8, u8), Vec<(u8, u8)>> = HashMap::new();
+ 
+@@ -361,6 +363,13 @@ fn load_inputs(cfg_dir: &Path, rom: &mut Vec<u8>, all_cfg_roots: bool) -> Result
+                 terminal_jsr_sites.insert(mirror);
+             }
+         }
++        for &site_pc16 in &cfg.brk_rti {
++            let site = (bank << 16) | (site_pc16 & 0xFFFF);
++            brk_rti_sites.insert(site);
++            if let Some(mirror) = mirror_pc24(mapping, site) {
++                brk_rti_sites.insert(mirror);
++            }
++        }
+         for site in &cfg.indirect_dispatch {
+             let pc24 = (bank << 16) | (site.site_pc16 & 0xFFFF);
+             let value = IndirectDispatchSite {
+@@ -493,6 +502,7 @@ fn load_inputs(cfg_dir: &Path, rom: &mut Vec<u8>, all_cfg_roots: bool) -> Result
+         hle_dispatch,
+         inline_skip,
+         terminal_jsr_sites,
++        brk_rti_sites,
+         declared_exit_modes,
+         declared_exit_sets,
+         reloc_regions,
+@@ -564,7 +574,10 @@ fn summarize(
+         pcs.push(site);
+         // COP tiers to the interpreter (see lowering::_h_cop) and is M/X-
+         // transparent, so it is a modelled call, not poison. BRK is not.
+-        if insn.mnem == "BRK" && !graph.data_region_exec_pcs.contains(&site) {
++        if insn.mnem == "BRK"
++            && !graph.data_region_exec_pcs.contains(&site)
++            && !inputs.brk_rti_sites.contains(&site)
++        {
+             poison_reasons.insert(format!("{}_at_{site:06X}", insn.mnem.to_ascii_lowercase()));
+         }
+         if let Some(entries) = &insn.dispatch_entries {
+@@ -1197,6 +1210,7 @@ fn analyze(
+                 callee_inline_skip: Some(&inline_args),
+                 inline_dispatch_loop_pcs: inline_loops,
+                 terminal_jsr_sites: Some(&inputs.terminal_jsr_sites),
++                brk_rti_sites: Some(&inputs.brk_rti_sites),
+                 global_inline_skip: Some(&inline_args),
+                 stop_on_unknown_callee_exit: true,
+                 reloc_regions: Some(&inputs.reloc_regions),
+diff --git a/recompiler-rs/src/cfg.rs b/recompiler-rs/src/cfg.rs
+index e3ed091..0e91ecc 100644
+--- a/recompiler-rs/src/cfg.rs
++++ b/recompiler-rs/src/cfg.rs
+@@ -130,6 +130,9 @@ pub struct BankCfg {
+     pub inline_dispatch_loops: BTreeSet<u32>,
+     pub terminal_jsr: BTreeSet<u32>,
+     pub noreturn_jsr: BTreeSet<u32>,
++    /// `brk_rti <site_pc16>`: a BRK whose native vector is a bare RTI -- a
++    /// two-byte no-op on hardware. Decoded as a fall-through, not poison.
++    pub brk_rti: BTreeSet<u32>,
+     pub hle_spc_upload: Vec<u32>,
+     pub hle_func: BTreeMap<u32, String>, // pc16 -> c_function_name
+     pub hle_dispatch: BTreeMap<u32, String>, // site_pc16 -> c_function_name
+@@ -636,6 +639,18 @@ pub fn parse_bank_cfg(text: &str, path: &str) -> Result<BankCfg, String> {
+             }
+             continue;
+         }
++        // brk_rti <site_pc16>
++        if head == "brk_rti" {
++            if tokens.len() != 2 {
++                return Err(format!(
++                    "{path}: brk_rti needs exactly one <site_pc16>, got: {stripped:?}"
++                ));
++            }
++            let site_pc16 =
++                parse_hex(tokens[1]).map_err(|e| format!("{path}: brk_rti {e}"))? & 0xFFFF;
++            cfg.brk_rti.insert(site_pc16);
++            continue;
++        }
+         // func <name> <hex_pc> [end:..] [tail_call:..] [exit_mx:M,X] ...
+         if head == "func" {
+             if tokens.len() < 3 {
+@@ -1249,6 +1264,12 @@ exit_mx_set 028000 M0X0 M0X1
+         assert_eq!(cfg.terminal_jsr, BTreeSet::from([0xA436]));
+     }
+ 
++    #[test]
++    fn brk_rti_parse() {
++        let cfg = parse_bank_cfg("bank = 80\nbrk_rti B577\n", "test.cfg").unwrap();
++        assert_eq!(cfg.brk_rti, BTreeSet::from([0xB577]));
++    }
++
+     #[test]
+     fn noreturn_jsr_parse() {
+         let cfg = parse_bank_cfg("bank = BA\nnoreturn_jsr 9C36\n", "test.cfg").unwrap();
+diff --git a/recompiler-rs/src/decoder.rs b/recompiler-rs/src/decoder.rs
+index 31afbfe..0c02852 100644
+--- a/recompiler-rs/src/decoder.rs
++++ b/recompiler-rs/src/decoder.rs
+@@ -226,6 +226,8 @@ pub struct DecodeEnv<'a> {
+     pub callee_inline_skip: Option<&'a HashMap<u32, i32>>,
+     pub inline_dispatch_loop_pcs: Option<&'a std::collections::BTreeSet<u32>>,
+     pub terminal_jsr_sites: Option<&'a std::collections::BTreeSet<u32>>,
++    /// `brk_rti` sites (24-bit, mirrors included): BRK falls through.
++    pub brk_rti_sites: Option<&'a std::collections::BTreeSet<u32>>,
+     /// Folded-in process-global the Python decode path read (set_global_inline_skip).
+     pub global_inline_skip: Option<&'a HashMap<u32, i32>>,
+     /// LLE-first analysis must not guess that a callee preserves M/X.  Stop
+@@ -716,6 +718,18 @@ fn labeled_successors(
+     let next_pc = (pc + insn.length as u32) & 0xFFFF;
+     let mnem = insn.mnem;
+ 
++    if mnem == "BRK"
++        && env
++            .brk_rti_sites
++            .map_or(false, |s| s.contains(&(insn.addr & 0xFFFFFF)))
++    {
++        // brk_rti: the round trip through a bare RTI returns past the
++        // signature byte with P restored -- widths and PHP stack unchanged.
++        return vec![(
++            DecodeKey::with_stack(addr24(bank, next_pc), key.m, key.x, key.p_stack.clone()),
++            "fall",
++        )];
++    }
+     if is_terminator(mnem) {
+         return vec![];
+     }
+@@ -4139,6 +4153,19 @@ mod tests {
+         assert!(rts.successors.is_empty());
+     }
+ 
++    #[test]
++    fn brk_rti_site_falls_through() {
++        // 8000 BRK #$00 / LDA #$01 / RTS
++        let rom = rom_at_8000(&[0x00, 0x00, 0xA9, 0x01, 0x60]);
++        let plain = decode_function(&rom, 0, 0x8000, 1, 1, None, &DecodeEnv::default());
++        assert!(plain.get(&k(0x8002)).is_none());
++        let sites = std::collections::BTreeSet::from([0x008000u32]);
++        let env = DecodeEnv { brk_rti_sites: Some(&sites), ..DecodeEnv::default() };
++        let graph = decode_function(&rom, 0, 0x8000, 1, 1, None, &env);
++        assert!(graph.get(&k(0x8002)).is_some());
++        assert!(graph.get(&k(0x8004)).is_some());
++    }
++
+     #[test]
+     fn ptrcall_uses_pea_return_without_inlining_explicit_target() {
+         // PEA $8008; JMP ($0010). The dispatched RTS resumes at $8009,
+diff --git a/recompiler/snes65816.py b/recompiler/snes65816.py
+index 7b9f39f..d8d7084 100644
+--- a/recompiler/snes65816.py
++++ b/recompiler/snes65816.py
+@@ -224,7 +224,7 @@ class Insn:
+                   'dispatch_forced_x', 'dispatch_consumed_stack_bytes',
+                   'dispatch_configured_stack_bytes',
+                   'const_z_fold_unconditional', 'const_z_fold_dead_pc24',
+-                  'data_region_exec', 'terminal_jsr', 'noreturn_jsr')
++                  'data_region_exec', 'terminal_jsr', 'noreturn_jsr', 'brk_rti')
+ 
+     def __init__(self, addr, opcode, mnem, mode, operand, length):
+         self.addr = addr
+@@ -292,6 +292,7 @@ class Insn:
+         # distinct from terminal_jsr: the target does not consume its frame as
+         # inline data, and the exceptional target remains an LLE safety path.
+         self.noreturn_jsr = False
++        self.brk_rti = False
+         self.m_flag = 1
+         self.x_flag = 1
+         # Constant-Z branch fold: when set on a BEQ/BNE, the preceding
+diff --git a/recompiler/v2/cfg_loader.py b/recompiler/v2/cfg_loader.py
+index 721ef22..2dd950c 100644
+--- a/recompiler/v2/cfg_loader.py
++++ b/recompiler/v2/cfg_loader.py
+@@ -174,6 +174,29 @@ class BankCfg:
+     # terminal_jsr, the callee does not consume the call frame as inline data;
+     # emission preserves the real frame and hands the exceptional path to LLE.
+     noreturn_jsr: set = field(default_factory=set)
++    # `brk_rti <site_pc16>` -- the BRK at this site is a two-byte no-op on
++    # hardware: the native BRK vector points at a bare RTI, so the interrupt
++    # pushes PB, PC+2 and P and the RTI pulls them straight back. Decode
++    # falls through it, and the emitter compiles the round trip (the stack
++    # bytes written, the RTI's cycles) instead of leaving for the interpreter.
++    # ROM hacks that fill with `00 00` rely on it. The emitter checks the
++    # vector, so a site whose BRK goes anywhere else is rejected.
++    brk_rti: set = field(default_factory=set)
++    # `live_operand <site_pc16>` — the immediate operand of the instruction at
++    # this site is read from the ROM image at run time instead of being
++    # folded into the generated C. For an operand the host edits in the
++    # loaded ROM (a cheat raising a limit, a patch toggled live): compiled
++    # code then sees the edit exactly as the interpreter would. Cycle cost
++    # is unchanged -- it comes from the opcode, which is still the IMM form.
++    live_operand: set = field(default_factory=set)
++    # `entry_hook <pc16> <c_function>` — the compiled routine at <pc16> calls
++    # `void c_function(CpuState *cpu, uint32 pc24)` once per entry, with the
++    # caller's registers, before its first instruction runs. The compiled
++    # counterpart of interp_bridge_set_pre_opcode_hook: a host that observes
++    # a routine's calls no longer has to keep it interpreted. The call sits
++    # after the entry block's deadline check, so an entry that yields to the
++    # interpreter there is seen by the interpreter's hook instead, not twice.
++    entry_hook: dict = field(default_factory=dict)
+     # `hle_spc_upload <pc>` directives — replace the recompiled body of
+     # the function starting at <pc> with a single call to the runtime
+     # HLE helper RtlUploadSpcImageFromDp. The standard SNES SPC upload
+@@ -513,6 +536,55 @@ def load_bank_cfg(path: str) -> BankCfg:
+                 cfg.noreturn_jsr.add(site_pc16)
+                 continue
+ 
++            # live_operand <site_pc16> — read this site's immediate from ROM
++            # at run time. The emitter validates that the opcode is IMM.
++            if head == 'live_operand':
++                if len(tokens) != 2:
++                    raise ValueError(
++                        f"{path}: live_operand needs exactly one <site_pc16>, "
++                        f"got: {stripped!r}")
++                try:
++                    site_pc16 = _parse_hex(tokens[1]) & 0xFFFF
++                except ValueError as e:
++                    raise ValueError(
++                        f"{path}: live_operand bad site {tokens[1]!r}: {e}")
++                cfg.live_operand.add(site_pc16)
++                continue
++
++            # entry_hook <pc16> <c_function> — call a host function on entry
++            # to the compiled routine at <pc16>. See BankCfg.entry_hook.
++            if head == 'entry_hook':
++                if len(tokens) != 3:
++                    raise ValueError(
++                        f"{path}: entry_hook needs <pc16> <c_function>, "
++                        f"got: {stripped!r}")
++                try:
++                    pc16 = _parse_hex(tokens[1]) & 0xFFFF
++                except ValueError as e:
++                    raise ValueError(
++                        f"{path}: entry_hook bad pc {tokens[1]!r}: {e}")
++                c_name = tokens[2]
++                if not c_name.replace('_', '').isalnum() or c_name[0].isdigit():
++                    raise ValueError(
++                        f"{path}: entry_hook c_function must be a valid C "
++                        f"identifier, got: {c_name!r}")
++                cfg.entry_hook[pc16] = c_name
++                continue
++
++            # brk_rti <site_pc16> — a BRK whose vector is a bare RTI.
++            if head == 'brk_rti':
++                if len(tokens) != 2:
++                    raise ValueError(
++                        f"{path}: brk_rti needs exactly one <site_pc16>, "
++                        f"got: {stripped!r}")
++                try:
++                    site_pc16 = _parse_hex(tokens[1]) & 0xFFFF
++                except ValueError as e:
++                    raise ValueError(
++                        f"{path}: brk_rti bad site {tokens[1]!r}: {e}")
++                cfg.brk_rti.add(site_pc16)
++                continue
++
+             # hle_dispatch <site_pc16> <c_function_name> — replace the
+             # unresolved-dispatch trap at the indirect JMP/JML/JSR site
+             # at <site_pc16> with a tail-call to the named C helper.
+diff --git a/recompiler/v2/codegen.py b/recompiler/v2/codegen.py
+index b0f2834..1a0f98e 100644
+--- a/recompiler/v2/codegen.py
++++ b/recompiler/v2/codegen.py
+@@ -2598,6 +2598,24 @@ def _emit_stop(op: Stop) -> List[str]:
+ 
+ 
+ def _emit_break(op: Break) -> List[str]:
++    if op.rti_round_trip and op.source_pc24 is not None:
++        # brk_rti: BRK pushes PB, the address past its signature byte and P
++        # (native mode), sets I and clears D; the vector's bare RTI pulls the
++        # same four bytes. What stays is the bytes left below S and the time:
++        # the BRK's cycles are the block's, the RTI's 7 (6 + 1 native) are
++        # charged here at the speed of bank $00, where the vector points.
++        ret = (op.source_pc24 + 2) & 0xFFFF
++        return [
++            "/* BRK to a bare RTI (brk_rti): the round trip, then on */",
++            "{ uint16 _s = cpu->S;",
++            "  cpu_mirrors_to_p(cpu);",
++            "  cpu_write8(cpu, 0x00, _s, cpu->PB);",
++            f"  cpu_write8(cpu, 0x00, (uint16)(_s - 1), 0x{ret >> 8:02x});",
++            f"  cpu_write8(cpu, 0x00, (uint16)(_s - 2), 0x{ret & 0xFF:02x});",
++            "  cpu_write8(cpu, 0x00, (uint16)(_s - 3), (uint8)cpu->P);",
++            "  cpu->cycles += 7;",
++            "  cpu->master_cycles += 7 * 8; }",
++        ]
+     if not op.tier_to_lle:
+         return ["/* COP: software interrupt */" if op.cop
+                 else "/* BRK: software interrupt */"]
+diff --git a/recompiler/v2/decoder.py b/recompiler/v2/decoder.py
+index daf9680..d7c200e 100644
+--- a/recompiler/v2/decoder.py
++++ b/recompiler/v2/decoder.py
+@@ -906,6 +906,11 @@ def _labeled_successors(insn: Insn, key: DecodeKey, bank: int,
+ 
+     mnem = insn.mnem
+ 
++    if mnem == 'BRK' and getattr(insn, 'brk_rti', False):
++        # brk_rti: the interrupt round trip returns past the signature byte
++        # with P restored, so the widths and the PHP stack are unchanged.
++        return [(DecodeKey(addr24(bank, next_pc), key.m, key.x, key.p_stack), 'fall')]
++
+     if mnem in _TERMINATORS:
+         return []
+ 
+@@ -1899,6 +1904,7 @@ def decode_function(rom: bytes, bank: int, start: int,
+                      inline_arg_map: Optional[Dict[int, int]] = None,
+                      terminal_jsr_sites: Optional[set] = None,
+                      noreturn_jsr_sites: Optional[set] = None,
++                     brk_rti_sites: Optional[set] = None,
+                      stop_on_unknown_callee_exit: bool = False,
+                     ) -> "FunctionDecodeGraph":
+     """Public cached wrapper around `_decode_function_uncached`.
+@@ -1924,6 +1930,7 @@ def decode_function(rom: bytes, bank: int, start: int,
+             inline_arg_map=inline_arg_map,
+             terminal_jsr_sites=terminal_jsr_sites,
+             noreturn_jsr_sites=noreturn_jsr_sites,
++            brk_rti_sites=brk_rti_sites,
+             stop_on_unknown_callee_exit=stop_on_unknown_callee_exit,
+         )
+ 
+@@ -1940,6 +1947,7 @@ def decode_function(rom: bytes, bank: int, start: int,
+         _identity(inline_arg_map),
+         _identity(terminal_jsr_sites),
+         _identity(noreturn_jsr_sites),
++        _identity(brk_rti_sites),
+         bool(stop_on_unknown_callee_exit),
+     )
+     cached = _DECODE_CACHE.get(cache_key)
+@@ -1964,6 +1972,7 @@ def decode_function(rom: bytes, bank: int, start: int,
+         inline_arg_map=inline_arg_map,
+         terminal_jsr_sites=terminal_jsr_sites,
+         noreturn_jsr_sites=noreturn_jsr_sites,
++        brk_rti_sites=brk_rti_sites,
+         stop_on_unknown_callee_exit=stop_on_unknown_callee_exit,
+     )
+     _DECODE_CACHE[cache_key] = graph
+@@ -1985,6 +1994,7 @@ def _decode_function_uncached(rom: bytes, bank: int, start: int,
+                      inline_arg_map: Optional[Dict[int, int]] = None,
+                      terminal_jsr_sites: Optional[set] = None,
+                      noreturn_jsr_sites: Optional[set] = None,
++                     brk_rti_sites: Optional[set] = None,
+                      stop_on_unknown_callee_exit: bool = False,
+                     ) -> FunctionDecodeGraph:
+     """Decode a function starting at (bank, start) with entry (m, x) state.
+@@ -2162,6 +2172,17 @@ def _decode_function_uncached(rom: bytes, bank: int, start: int,
+                     f"JSR at ${insn.addr & 0xFFFFFF:06X} cannot be both "
+                     "terminal_jsr and noreturn_jsr")
+             insn.noreturn_jsr = True
++        if brk_rti_sites and (insn.addr & 0xFFFFFF) in brk_rti_sites:
++            if insn.mnem != 'BRK':
++                raise ValueError(
++                    f"brk_rti at ${insn.addr & 0xFFFFFF:06X} does not name a "
++                    f"BRK (decoded {insn.mnem})")
++            vector = rom[lorom_offset(0, 0xFFE6)] | rom[lorom_offset(0, 0xFFE7)] << 8
++            if vector < 0x8000 or rom[lorom_offset(0, vector)] != 0x40:
++                raise ValueError(
++                    f"brk_rti at ${insn.addr & 0xFFFFFF:06X}: the native BRK "
++                    f"vector ${vector:04X} is not a bare RTI")
++            insn.brk_rti = True
+ 
+         # JSL/JML dispatch-table detection: if the call target is a
+         # registered dispatch helper, decode the bytes immediately
+diff --git a/recompiler/v2/emit_bank.py b/recompiler/v2/emit_bank.py
+index c7a6c56..8632674 100644
+--- a/recompiler/v2/emit_bank.py
++++ b/recompiler/v2/emit_bank.py
+@@ -81,6 +81,9 @@ def emit_bank(rom: bytes, bank: int,
+               indirect_dispatch=None,
+               terminal_jsr_sites=None,
+               noreturn_jsr_sites=None,
++              live_operand_sites=None,
++              entry_hooks=None,
++              brk_rti_sites=None,
+               suppressed_collector=None,
+               const_z_fold_collector=None,
+               dispatch_target_suppressed_collector=None,
+@@ -204,6 +207,9 @@ def emit_bank(rom: bytes, bank: int,
+             indirect_dispatch=indirect_dispatch,
+             terminal_jsr_sites=terminal_jsr_sites,
+             noreturn_jsr_sites=noreturn_jsr_sites,
++            live_operand_sites=live_operand_sites,
++            entry_hooks=entry_hooks,
++            brk_rti_sites=brk_rti_sites,
+             suppressed_collector=suppressed_collector,
+             const_z_fold_collector=const_z_fold_collector,
+             dispatch_target_suppressed_collector=
+diff --git a/recompiler/v2/emit_function.py b/recompiler/v2/emit_function.py
+index d9b5946..9c0a57f 100644
+--- a/recompiler/v2/emit_function.py
++++ b/recompiler/v2/emit_function.py
+@@ -50,6 +50,7 @@ from v2.ir import (  # noqa: E402
+     IROp, IRBlock, Value,
+     CondBranch, Goto, IndirectGoto, Call, Return,
+     PullReg, PushReg, Pull, Push, PushEffectiveAddress, Reg,
++    ConstI, Read, SegRef, SegKind,
+ )
+ 
+ 
+@@ -59,6 +60,31 @@ def _label_for(key: DecodeKey) -> str:
+     return f"L_{pc:04X}_M{key.m}X{key.x}"
+ 
+ 
++def _live_operand(insn, ops: List[IROp]) -> List[IROp]:
++    """`live_operand`: replace the folded immediate with a ROM read of it.
++
++    The operand bytes follow the opcode in the program bank, so the read is
++    PB:(pc+1) at the instruction's own width -- exactly the bytes the CPU
++    fetches. Only the constant changes; the opcode, and with it the cycle
++    charge, stays the IMM form.
++    """
++    if insn.mode != _MODE_IMM:
++        raise ValueError(
++            f"live_operand at ${insn.addr & 0xFFFFFF:06X}: {insn.mnem} is not "
++            f"an immediate-mode instruction")
++    pc = insn.addr & 0xFFFFFF
++    seg = SegRef(kind=SegKind.LONG, offset=(pc + 1) & 0xFFFF,
++                 bank=(pc >> 16) & 0xFF)
++    out = list(ops)
++    for i, op in enumerate(out):
++        if isinstance(op, ConstI) and op.value == insn.operand:
++            out[i] = Read(seg=seg, width=op.width, out=op.out)
++            return out
++    raise ValueError(
++        f"live_operand at ${pc:06X}: {insn.mnem} lowers without a constant "
++        f"operand to replace")
++
++
+ def _block_cycle_const(pairs) -> int:
+     """Static (gen-time) 65816 CPU-cycle cost of a block's instructions.
+ 
+@@ -468,6 +494,9 @@ def emit_function(rom: bytes, bank: int, start: int,
+                   inline_arg_map=None,
+                   terminal_jsr_sites=None,
+                   noreturn_jsr_sites=None,
++                  live_operand_sites=None,
++                  entry_hooks=None,
++                  brk_rti_sites=None,
+                   entry_s_offset: int = 0) -> str:
+     """Emit a complete v2 C function source for one 65816 function.
+ 
+@@ -590,7 +619,8 @@ def emit_function(rom: bytes, bank: int, start: int,
+                             sibling_entry_pcs=sibling_entry_pcs,
+                             inline_arg_map=inline_arg_map,
+                             terminal_jsr_sites=terminal_jsr_sites,
+-                            noreturn_jsr_sites=noreturn_jsr_sites)
++                            noreturn_jsr_sites=noreturn_jsr_sites,
++                            brk_rti_sites=brk_rti_sites)
+     # Forward any suppressed indirect calls upward so emit_bank can
+     # aggregate them into the build report. List-of-records.
+     if suppressed_collector is not None:
+@@ -797,6 +827,9 @@ def emit_function(rom: bytes, bank: int, start: int,
+         flat: List[IROp] = []
+         for di in cfg.blocks[key].insns:
+             ops = lower(di.insn, value_factory=vf)
++            if (live_operand_sites
++                    and (di.insn.addr & 0xFFFFFF) in live_operand_sites):
++                ops = _live_operand(di.insn, ops)
+             pairs.append((di.insn, ops))
+             flat.extend(ops)
+         block_per_insn_ir[key] = pairs
+@@ -2103,6 +2136,14 @@ def emit_function(rom: bytes, bank: int, start: int,
+     # resolved to a SKIP_N non-local return (cpu_resolve_ancestor_skip).
+     # Index by the just-pushed g_recomp_stack_top; pop is implicit (top--).
+     src.append(f'  if (g_recomp_stack_top >= 1) g_cpu_entry_s[g_recomp_stack_top - 1] = _entry_s;')
++    # `entry_hook`: the host sees each entry once. Called from the entry
++    # block after its deadline check (below), and flagged, so neither a yield
++    # at the entry -- which the interpreter's own hook then sees -- nor a
++    # branch back to the entry block reports the same call twice.
++    entry_hook_name = (entry_hooks or {}).get(fn_entry_pc)
++    if entry_hook_name:
++        src.append(f'  extern void {entry_hook_name}(CpuState *cpu, uint32 pc24);')
++        src.append('  uint8 _entry_hooked = 0;')
+     for i, key in enumerate(block_order):
+         src.append(f"  {_label_for(key)}:")
+         # Trace block entry — gives us the SNES PC chain in the trace ring.
+@@ -2136,6 +2177,11 @@ def emit_function(rom: bytes, bank: int, start: int,
+             f'      return interp_bridge_lle_yield_unwind('
+             f'cpu, {_transfer_target_expr(block_pc24, False)});')
+         src.append('    }')
++        if (entry_hook_name and block_pc24 == fn_entry_pc
++                and key.m == entry_m and key.x == entry_x):
++            src.append(
++                f'    if (!_entry_hooked) {{ _entry_hooked = 1; '
++                f'{entry_hook_name}(cpu, 0x{fn_entry_pc:06X}u); }}')
+         # Cartridge coprocessors observe CPU bus accesses no earlier than this
+         # architectural block boundary. The aggregate static charge below
+         # advances the frame clock to the end of the block before its emitted
+diff --git a/recompiler/v2/ir.py b/recompiler/v2/ir.py
+index 887a21c..ecc3e94 100644
+--- a/recompiler/v2/ir.py
++++ b/recompiler/v2/ir.py
+@@ -419,6 +419,8 @@ class Break(IROp):
+     cop: bool
+     source_pc24: Optional[int] = None
+     tier_to_lle: bool = False
++    # brk_rti: compile the round trip to a bare-RTI vector and fall through.
++    rti_round_trip: bool = False
+ 
+ 
+ @dataclass(frozen=True)
+diff --git a/recompiler/v2/lowering.py b/recompiler/v2/lowering.py
+index 7e64ccd..656a459 100644
+--- a/recompiler/v2/lowering.py
++++ b/recompiler/v2/lowering.py
+@@ -424,7 +424,8 @@ def _h_nop(insn, vf): return [Nop()]
+ def _h_wdm(insn, vf): return [Nop()]
+ def _h_brk(insn, vf): return [Break(
+     cop=False, source_pc24=insn.addr & 0xFFFFFF,
+-    tier_to_lle=getattr(insn, 'data_region_exec', False))]
++    tier_to_lle=getattr(insn, 'data_region_exec', False),
++    rti_round_trip=getattr(insn, 'brk_rti', False))]
+ # A real COP is a syscall: it pushes PB/PC/P, the handler runs, and its RTI
+ # pops P again -- so a COP is M/X-transparent by hardware and decode may
+ # continue past it in the same widths. The only thing that cannot be compiled
+diff --git a/recompiler/v2/program_emit.py b/recompiler/v2/program_emit.py
+index 485dde8..b49ed9e 100644
+--- a/recompiler/v2/program_emit.py
++++ b/recompiler/v2/program_emit.py
+@@ -877,6 +877,24 @@ def emit_program(*, rom: bytes, parsed, manifest: ProgramManifest,
+                     (bank << 16) | (site & 0xFFFF)
+                     for site in cfg.noreturn_jsr
+                 }
++            brk_rti_sites = None
++            if cfg is not None and getattr(cfg, "brk_rti", None):
++                brk_rti_sites = {
++                    (bank << 16) | (site & 0xFFFF)
++                    for site in cfg.brk_rti
++                }
++            live_operand_sites = None
++            if cfg is not None and getattr(cfg, "live_operand", None):
++                live_operand_sites = {
++                    (bank << 16) | (site & 0xFFFF)
++                    for site in cfg.live_operand
++                }
++            entry_hooks = None
++            if cfg is not None and getattr(cfg, "entry_hook", None):
++                entry_hooks = {
++                    (bank << 16) | (pc & 0xFFFF): name
++                    for pc, name in cfg.entry_hook.items()
++                }
+             if indirect_call_tables:
+                 remapped_tables = dict(indirect_call_tables)
+                 for site, value in indirect_call_tables.items():
+@@ -899,6 +917,9 @@ def emit_program(*, rom: bytes, parsed, manifest: ProgramManifest,
+                 indirect_dispatch=indirect_dispatch or None,
+                 terminal_jsr_sites=terminal_jsr_sites,
+                 noreturn_jsr_sites=noreturn_jsr_sites,
++                live_operand_sites=live_operand_sites,
++                entry_hooks=entry_hooks,
++                brk_rti_sites=brk_rti_sites,
+                 data_regions=data_regions,
+                 exclude_ranges=(getattr(cfg, "exclude_ranges", None)
+                                 if cfg is not None else None),
+diff --git a/tests/v2/test_live_operand.py b/tests/v2/test_live_operand.py
+new file mode 100644
+index 0000000..1b49368
+--- /dev/null
++++ b/tests/v2/test_live_operand.py
+@@ -0,0 +1,57 @@
++"""`live_operand`: an immediate read from the ROM image at run time.
++
++A host that edits an operand in the loaded ROM (a cheat raising a limit) only
++reaches compiled code if the emitter did not fold the constant into C.
++"""
++import os
++import tempfile
++
++import pytest
++
++from v2.cfg_loader import load_bank_cfg  # noqa: E402
++from v2.emit_function import emit_function  # noqa: E402
++
++
++def _rom(code: bytes) -> bytes:
++    return code + bytes(0x8000 - len(code))
++
++
++def test_live_operand_parses():
++    fd, path = tempfile.mkstemp(suffix='.cfg', text=True)
++    with os.fdopen(fd, 'w', encoding='utf-8') as f:
++        f.write("bank = 00\nlive_operand c236\n")
++    try:
++        assert load_bank_cfg(path).live_operand == {0xC236}
++    finally:
++        os.unlink(path)
++
++
++def test_wide_immediate_becomes_a_rom_word_read():
++    rom = _rom(bytes.fromhex('C9 40 00 60'))          # CMP #$0040 / RTS
++    folded = emit_function(rom, bank=0, start=0x8000, entry_m=0, entry_x=0,
++                           end=0x8004, func_name='Cmp')
++    live = emit_function(rom, bank=0, start=0x8000, entry_m=0, entry_x=0,
++                         end=0x8004, func_name='Cmp',
++                         live_operand_sites={0x008000})
++    assert '= 0x40;' in folded
++    assert '= 0x40;' not in live
++    assert 'cpu_read16(cpu, 0x00, (uint16)(0x8001))' in live
++    # The cycle charge comes from the opcode and does not move.
++    charge = [l for l in folded.splitlines() if 'cpu->cycles +=' in l]
++    assert charge == [l for l in live.splitlines() if 'cpu->cycles +=' in l]
++
++
++def test_narrow_immediate_becomes_a_rom_byte_read():
++    rom = _rom(bytes.fromhex('C9 40 60'))             # CMP #$40 / RTS at m=1
++    live = emit_function(rom, bank=0, start=0x8000, entry_m=1, entry_x=1,
++                         end=0x8003, func_name='Cmp',
++                         live_operand_sites={0x008000})
++    assert 'cpu_read8(cpu, 0x00, (uint16)(0x8001))' in live
++
++
++def test_non_immediate_site_is_rejected():
++    rom = _rom(bytes.fromhex('A5 10 60'))             # LDA $10 / RTS
++    with pytest.raises(ValueError, match='not an immediate'):
++        emit_function(rom, bank=0, start=0x8000, entry_m=1, entry_x=1,
++                      end=0x8003, func_name='Lda',
++                      live_operand_sites={0x008000})
+diff --git a/tests/v2/test_entry_hook.py b/tests/v2/test_entry_hook.py
+new file mode 100644
+index 0000000..83f51dd
+--- /dev/null
++++ b/tests/v2/test_entry_hook.py
+@@ -0,0 +1,47 @@
++"""`entry_hook`: a host function called once per entry to a compiled routine."""
++import os
++import tempfile
++
++from v2.cfg_loader import load_bank_cfg  # noqa: E402
++from v2.emit_function import emit_function  # noqa: E402
++
++
++def _rom(code: bytes) -> bytes:
++    return code + bytes(0x8000 - len(code))
++
++
++def test_entry_hook_parses():
++    fd, path = tempfile.mkstemp(suffix='.cfg', text=True)
++    with os.fdopen(fd, 'w', encoding='utf-8') as f:
++        f.write("bank = 00\nentry_hook 9437 HostSawList\n")
++    try:
++        assert load_bank_cfg(path).entry_hook == {0x9437: 'HostSawList'}
++    finally:
++        os.unlink(path)
++
++
++def test_hook_runs_after_the_entry_deadline_check_and_once():
++    # DEX / BNE back to the entry / RTS: the entry block is also a loop head.
++    rom = _rom(bytes.fromhex('CA D0 FD 60'))
++    src = emit_function(rom, bank=0, start=0x8000, entry_m=1, entry_x=1,
++                        end=0x8004, func_name='Loop',
++                        entry_hooks={0x008000: 'HostSawList'})
++    assert 'extern void HostSawList(CpuState *cpu, uint32 pc24);' in src
++    call = 'if (!_entry_hooked) { _entry_hooked = 1; HostSawList(cpu, 0x008000u); }'
++    assert src.count(call) == 1
++    entry = src.index('  L_8000_M1X1:')
++    # A yield at the entry resumes in the interpreter, whose own hook sees
++    # the call; the compiled one must not have fired before it.
++    yield_at_entry = src.index('interp_bridge_lle_yield_unwind', entry)
++    assert yield_at_entry < src.index(call)
++    # And nothing has been charged or executed yet.
++    assert src.index(call) < src.index('cpu->cycles +=', entry)
++
++
++def test_no_hook_no_code():
++    rom = _rom(bytes.fromhex('60'))
++    src = emit_function(rom, bank=0, start=0x8000, entry_m=1, entry_x=1,
++                        end=0x8001, func_name='Plain',
++                        entry_hooks={0x009000: 'Elsewhere'})
++    assert 'Elsewhere' not in src
++    assert '_entry_hooked' not in src
+diff --git a/tests/v2/test_brk_rti.py b/tests/v2/test_brk_rti.py
+new file mode 100644
+index 0000000..b897576
+--- /dev/null
++++ b/tests/v2/test_brk_rti.py
+@@ -0,0 +1,59 @@
++"""`brk_rti`: a BRK whose native vector is a bare RTI is a two-byte no-op."""
++import os
++import tempfile
++
++import pytest
++
++from _helpers import make_lorom_bank0  # noqa: E402
++from v2.cfg_loader import load_bank_cfg  # noqa: E402
++from v2.emit_function import emit_function  # noqa: E402
++
++# 8000  LDA #$05 / BRK #$00 / STA $10 / RTS      (m=1)
++CODE = bytes.fromhex('A9 05 00 00 85 10 60')
++
++
++def _rom(handler: int) -> bytes:
++    return make_lorom_bank0({0x8000: CODE, 0x8100: bytes([handler]),
++                             0xFFE6: b'\x00\x81'})
++
++
++def test_brk_rti_parses():
++    fd, path = tempfile.mkstemp(suffix='.cfg', text=True)
++    with os.fdopen(fd, 'w', encoding='utf-8') as f:
++        f.write("bank = 00\nbrk_rti 8002\n")
++    try:
++        assert load_bank_cfg(path).brk_rti == {0x8002}
++    finally:
++        os.unlink(path)
++
++
++def test_round_trip_is_compiled_and_falls_through():
++    src = emit_function(_rom(0x40), bank=0, start=0x8000, entry_m=1, entry_x=1,
++                        end=0x8007, func_name='Fill', brk_rti_sites={0x008002})
++    assert 'BRK to a bare RTI' in src
++    # the four bytes the interrupt pushes: PB, $8004 (past the signature), P
++    assert 'cpu_write8(cpu, 0x00, (uint16)(_s - 1), 0x80);' in src
++    assert 'cpu_write8(cpu, 0x00, (uint16)(_s - 2), 0x04);' in src
++    # ... and the code after it is compiled, not handed to the interpreter
++    assert 'cpu->D + 0x0010' in src
++    assert 'interp_tier_dispatch_tail' not in src
++    assert src.index('BRK to a bare RTI') < src.index('cpu->D + 0x0010')
++
++
++def test_without_the_directive_brk_still_ends_the_function():
++    src = emit_function(_rom(0x40), bank=0, start=0x8000, entry_m=1, entry_x=1,
++                        end=0x8007, func_name='Fill')
++    assert 'BRK to a bare RTI' not in src
++    assert 'cpu->D + 0x0010' not in src
++
++
++def test_a_vector_that_is_not_a_bare_rti_is_rejected():
++    with pytest.raises(ValueError, match='not a bare RTI'):
++        emit_function(_rom(0xEA), bank=0, start=0x8000, entry_m=1, entry_x=1,
++                      end=0x8007, func_name='Fill', brk_rti_sites={0x008002})
++
++
++def test_a_site_that_is_not_brk_is_rejected():
++    with pytest.raises(ValueError, match='does not name a BRK'):
++        emit_function(_rom(0x40), bank=0, start=0x8000, entry_m=1, entry_x=1,
++                      end=0x8007, func_name='Fill', brk_rti_sites={0x008000})

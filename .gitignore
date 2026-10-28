@@ -1,0 +1,117 @@
+# Build artifacts (all root-level CMake build trees)
+/build*/
+
+# ROM files (copyrighted)
+*.smc
+*.sfc
+*.rom
+
+# Hack output. The ROM is copyrighted; the IPS is not, but it is regenerated
+# byte-for-byte by tools/hack_optionsrows.py, so it is an artifact either way.
+*.ips
+
+# Active recompiler output -- generated locally per-developer
+src/gen/
+# ... and the Enhanced hack's, from metalmarines_enhanced.sfc
+src/gen-enhanced/
+# The patched ROM itself is derived from the copyrighted one
+metalmarines_enhanced.sfc
+
+# Extracted graphics/text (tools/extract_graphics.py output, once it
+# exists for this game) -- derived from the copyrighted ROM, generated
+# locally per-developer
+/extracted_assets/
+
+# Shapes exported with MM_ISO_EXPORT and replacements made from them
+# (docs/RENDERER.md, "Replacing a shape") -- derived from the ROM too
+/shapes/
+
+# Save files
+saves/
+*.sav
+*.srm
+
+# IDE
+.vs/
+*.vcxproj.user
+
+# OS
+Thumbs.db
+.DS_Store
+
+# Python caches
+__pycache__/
+*.pyc
+
+# Local-only config overrides (per-developer, applied after config.ini)
+config.local.ini
+
+# Boot traces / triage scratch (generated at runtime)
+boot_trace*.txt
+_*
+
+# On-demand WRAM snapshots (F4 hotkey) and other ad-hoc runtime dumps --
+# generated locally per-debugging-session, derived from the copyrighted
+# ROM's runtime state
+wram_snapshot.bin
+*.wram
+
+# Save states (numbered-slot hotkeys / --load-state) -- full emulator
+# snapshots derived from the copyrighted ROM's runtime state, generated
+# locally per-debugging-session
+savestate_*.bin
+
+# Written by the runtime's LLE bridge on exit (tier-down coverage); a per-run
+# artifact of MetalMarinesAOTHost, not source.
+tier2_coverage.json
+mm-video.ini
+mm-video.ini.tmp
+aot_state_*.bin
+# Save states kept as test fixtures rather than as scratch -- the hash
+# comparison in docs/UNIFIED.md is run against them, so they are named for
+# what they hold instead of for a slot that gets overwritten. Still derived
+# from the copyrighted ROM's runtime state, so still not committed.
+fixture_*.bin
+
+# the play copy and its runtime: built, not source
+MetalMarinesPlay.exe
+*.dll
+
+# staged beside the executable by recomp_target_launcher_ui, and written by it
+assets/
+keybinds.ini
+mm-launcher.ini
+
+# The DMA/ROM-touch census writes these; they are measurements, not sources.
+touch/
+
+# The Enhanced ROM play copy, same reason as MetalMarinesPlay.exe.
+MetalMarinesEnhancedPlay.exe
+
+# The unified tier (tools/build_unified.py): its ROM is derived from the
+# copyrighted one, its generated C is per-developer, and its play copy is
+# built the same way the other two are.
+src/gen-unified/
+metalmarines_unified.sfc
+MetalMarinesUnifiedPlay.exe
+
+# Everything the tools and the hosts write from the ROM: pictures, dumps,
+# frame captures, sound and the game's own text. None of it may enter the
+# repository, which holds no copyrighted material; a file of your own goes
+# in with `git add -f`.
+*.png
+*.ppm
+*.bin
+*.pal
+*.vram
+*.cgram
+*.oam
+*.spc
+*.wav
+*.pcm
+frame.json
+dumps/
+capture/
+script*.txt
+comm_script*.txt
+*_script.txt
