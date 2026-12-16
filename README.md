@@ -14,6 +14,29 @@ from that C, and none of the game's graphics, sound or text: all of that is
 made locally from your own copy ([Building](#building)), into files and
 folders the repository ignores.
 
+**Metal Marines is the property of Namco** (today Bandai Namco
+Entertainment). This is an unofficial fan project; it is neither affiliated
+with nor endorsed by Namco. See [License](#license).
+
+## Why this project exists
+
+Metal Marines is a project of the heart. Until now, a translation of this
+game was impossible: there is no string table, every screen carries its own
+packed font, and the text sits inside compressed assets that nothing could
+write back. I have spent years of my life trying to translate it.
+
+The goal is an **authentic reinterpretation** -- the original game,
+decompiled, understood and extended for today, without turning it into
+something it never was.
+
+Every way of changing the ROM directly is included as a Python application
+in `tools/`: the text and translation editor, the compressor, the graphics
+extraction, the font tools and the ROM hacks. Much of what is documented
+here I already knew long before this repository existed; only with today's
+AI tools could that knowledge finally be put into practice.
+
+**This project is not AI slop.** It is the end of a long, long journey.
+
 **Just want to build and play it?** See [SETUP.md](SETUP.md) for a
 Windows/Linux quick-start. Contributors should read
 [CONTRIBUTING.md](CONTRIBUTING.md) instead. What is known about the ROM
@@ -674,5 +697,8 @@ its MIT licence, and the submodules carry their own
 repository includes snesrecomp, so it may only be used and passed on for
 noncommercial purposes.
 
-Metal Marines itself is not covered: the game, its code, text, artwork and
-trademarks belong to their owners, and nothing of it is in this repository.
+Metal Marines itself is not covered. **All rights to Metal Marines -- the
+game, its code, text, artwork, music and trademarks -- belong to Namco**
+(today Bandai Namco Entertainment) and the respective rights holders. This
+is an unofficial, noncommercial fan project, not affiliated with or endorsed
+by Namco, and nothing of the game is in this repository.
